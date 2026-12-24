@@ -1,0 +1,113 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'sha256-5O3tJ59vktVe+ISlwtOs0U3gveCjWqD+EHX1dfBcAfo=';connect-src 'self';media-src blob:;img-src data:;style-src 'unsafe-inline';form-action 'none';base-uri 'none'"><script>(()=>{let k=location.hash.slice(1);if(k)try{history.replaceState(null,'',location.pathname)}catch{};const play=async function streamVideo(root, meta, secret, read) {
+  const $=s=>root.querySelector(s), v=$('video'), note=$('.note'), again=$('.again'), unmute=$('.unmute');
+  let alive=true,objectURL='',active=null,ms,sb,timer,job=0,busy=false,halt=false,autostart=true;
+  const chunks=meta.starts, names=i=>'part-'+String(i).padStart(5,'0')+'.bin';
+  function error(msg,canRetry=false){
+    halt=true; note.textContent=msg; note.hidden=false;again.hidden=!canRetry;unmute.hidden=true;
+  }
+  if(!/^[A-Za-z0-9_-]{43}$/.test(secret)){error('请用原二维码扫码观看。');return}
+  const decode=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+  const C=[window.MediaSource,window.ManagedMediaSource].find(c=>c && c.isTypeSupported(meta.mime));
+  if(!C || !window.crypto?.subtle){error('当前浏览器不支持这段视频，请用新版 Chrome、Edge 或 Safari 重新扫码。');return}
+  const key=await crypto.subtle.importKey('raw',decode(secret+'='),'AES-GCM',false,['decrypt']);
+  secret='';
+  async function load(i){
+    const controller=active=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),45000);
+    try {
+      const data=await read(names(i),controller.signal);
+      const iv=new Uint8Array(12);
+      iv.set(decode(meta.nonce));new DataView(iv.buffer).setUint32(8,i);
+      return await crypto.subtle.decrypt({name:'AES-GCM',iv},key,data);
+    } finally {clearTimeout(timeout);if(controller===active)active=null}
+  }
+  function edit(fn){
+    return new Promise((resolve,reject)=>{
+      const target=sb;
+      let failed=false;
+      const fail=()=>{failed=true};
+      function end(){
+        target.removeEventListener('error',fail);
+        target.removeEventListener('abort',fail);
+        target.removeEventListener('updateend',end);
+        if(failed)reject(Error('append'));else resolve();
+      }
+      target.addEventListener('error',fail);
+      target.addEventListener('abort',fail);
+      target.addEventListener('updateend',end);
+      try{fn(target)}catch(e){reject(e);end()}
+    });
+  }
+  function at(t){
+    let a=0,b=chunks.length;
+    while(a+1<b){let mid=Math.floor((a+b)/2);if(chunks[mid]<=t)a=mid;else b=mid}
+    return a;
+  }
+  let next=0,seek=false;
+  function range(t){
+    const r=v.buffered;
+    for(let i=0;i<r.length;i++)if(r.start(i)<=t+.08 && r.end(i)>t)return r.end(i);
+    return -1;
+  }
+  function tick(){
+    if(!alive||busy||halt||!sb||sb.updating||ms.readyState==='closed')return;
+    const end=range(v.currentTime);
+    if(!seek && (next>=chunks.length || end>v.currentTime+(v.paused?5:22)))return;
+    busy=true;
+    const run=job;
+    (async()=>{
+      if(seek){
+        seek=false;
+        if(end<0){
+          const n=at(v.currentTime);
+          next=n>0 && v.currentTime-chunks[n]<0.5?n-1:n;
+          if(sb.buffered.length)await edit(s=>s.remove(0,Infinity));
+        }
+      }
+      if(run!==job||next>=chunks.length||!alive)return;
+      if(v.currentTime>35 && sb.buffered.length && sb.buffered.start(0)<v.currentTime-32)
+        await edit(s=>s.remove(0,v.currentTime-22));
+      if(run!==job||!alive)return;
+      const data=await load(next+1);
+      if(run!==job||!alive)return;
+      try{await edit(s=>s.appendBuffer(data))}
+      catch(e){
+        if(e.name!=='QuotaExceededError'||v.currentTime<10)throw e;
+        await edit(s=>s.remove(0,v.currentTime-8));await edit(s=>s.appendBuffer(data));
+      }
+      next++;
+      if(run!==job||!alive)return;
+      note.hidden=true;
+      if(next===chunks.length && ms.readyState==='open')ms.endOfStream();
+      if(autostart){autostart=false;v.play().catch(()=>{});}
+    })().catch(e=>{
+      if(run===job&&alive)error(e.name==='OperationError'?'解密失败，请核对二维码和分段文件。':'暂时无法读取视频片段，请检查网络或文件是否齐全。',true);
+    }).finally(()=>{busy=false;if(alive&&!halt)setTimeout(tick,0)});
+  }
+  const sync=()=>{unmute.hidden=halt||v.paused||!v.muted};
+  unmute.onclick=()=>{v.muted=false;sync();v.play().catch(()=>{})};
+  ['pause','playing','volumechange'].forEach(e=>v.addEventListener(e,sync));
+  v.addEventListener('seeking',()=>{
+    if(!sb||!alive)return;
+    if(range(v.currentTime)<0){job++;active?.abort();seek=true;note.hidden=false;note.textContent='正在加载…';tick()}
+  });
+  v.addEventListener('error',()=>{if(alive)error('浏览器无法播放当前编码，请换用系统浏览器重新扫码。')});
+  again.onclick=()=>{if(!sb||v.error){note.textContent='请重新扫码，或重新打开本地试播。';again.hidden=true;return}
+    halt=false;again.hidden=true;note.textContent='正在重试…';tick()};
+  ms=new C();
+  v.disableRemotePlayback=true;
+  ms.addEventListener('sourceopen',async()=>{
+    try{
+      const data=await load(0);
+      if(!alive)return;
+      sb=ms.addSourceBuffer(meta.mime);
+      await edit(s=>s.appendBuffer(data));
+      ms.duration=meta.duration;
+      timer=setInterval(tick,550);tick();
+    }catch(e){if(alive)error(e.name==='OperationError'?'解密失败，请用原二维码重新扫码。':'无法打开视频，请检查文件是否齐全或换浏览器重新扫码。')}
+  },{once:true});
+  v.muted=true;
+  objectURL=URL.createObjectURL(ms);
+  v.src=objectURL;
+  return ()=>{alive=false;job++;active?.abort();clearInterval(timer);v.pause();v.removeAttribute('src');v.load();URL.revokeObjectURL(objectURL)};
+};document.addEventListener('DOMContentLoaded',()=>{play(document.body,{"duration":2088.375,"mime":"video/mp4; codecs=\"avc1.640028, mp4a.40.2\"","starts":[0,11.968,23.424,35.434666666666665,47.424,59.797333333333334,71.808,81.96266666666666,93.97333333333333,104.68266666666666,116.672,127.72266666666667,139.712,151.72266666666667,163.712,175.72266666666667,181.71733333333333,193.55733333333333,205.54666666666665,217.83466666666666,229.84533333333334,241.83466666666666,253.26933333333332,265.25866666666667,277.26933333333335,289.77066666666667,301.76,310.7626666666667,320.85333333333335,332.8426666666667,344.85333333333335,356.26666666666665,368.256,380.26666666666665,392.2986666666667,404.3093333333333,416.2986666666667,426.79466666666667,438.80533333333335,447.808,456.8106666666667,462.80533333333335,468.8,477.80266666666665,486.80533333333335,492.43733333333336,498.432,504.4266666666667,513.4293333333334,520.64,529.6426666666666,535.6373333333333,541.632,547.9253333333334,556.928,565.9306666666666,574.9333333333333,586.7946666666667,595.7973333333333,604.8,613.8026666666667,622.5493333333334,628.544,637.5466666666666,646.5493333333334,654.6773333333333,663.68,672.6826666666667,678.6773333333333,684.672,695.8933333333333,707.8826666666666,718.976,730.9653333333333,742.2293333333333,754.2186666666666,766.2293333333333,776.256,787.7546666666667,799.7653333333334,811.2213333333333,823.2106666666666,835.2213333333333,845.7173333333334,857.728,866.7093333333333,879.0613333333333,891.0506666666666,901.8026666666667,910.8053333333334,916.8,926.7626666666666,938.752,950.016,959.0186666666667,965.0133333333333,971.008,980.672,992.6826666666667,1004.2666666666667,1016.256,1025.2586666666666,1035.3066666666666,1044.3093333333334,1054.2933333333333,1066.304,1075.3066666666666,1086.2933333333333,1098.304,1111.936,1123.9253333333334,1135.936,1148.4586666666667,1160.4693333333332,1172.4586666666667,1183.0613333333333,1195.0506666666668,1205.184,1217.1733333333334,1229.0133333333333,1241.0026666666668,1254.016,1266.0053333333333,1278.016,1291.3066666666666,1303.296,1316.8426666666667,1328.8533333333332,1340.8426666666667,1351.0613333333333,1363.0506666666668,1373.7173333333333,1382.72,1392.512,1401.5146666666667,1407.7653333333333,1414.592,1423.5946666666666,1432.5973333333334,1438.72,1444.7146666666667,1451.264,1457.2586666666666,1466.6026666666667,1472.5973333333334,1480.5546666666667,1489.5573333333334,1500.3093333333334,1512.2986666666666,1523.968,1535.9786666666666,1547.968,1560.0213333333334,1572.0106666666666,1584.64,1596.6293333333333,1608.64,1617.216,1626.2186666666666,1637.4186666666667,1651.392,1663.3813333333333,1675.8826666666666,1681.8773333333334,1687.68,1696.256,1705.2586666666666,1713.5573333333334,1722.1333333333334,1728.128,1734.0586666666666,1740.0533333333333,1748.8,1754.7946666666667,1763.008,1774.5493333333334,1786.56,1792.64,1798.1013333333333,1804.096,1811.712,1820.7146666666667,1833.5573333333334,1844.0106666666666,1856.0213333333334,1868.672,1882.0053333333333,1894.016,1904.8106666666667,1916.8,1926.9333333333334,1938.9226666666666,1948.4586666666667,1954.4746666666667,1963.4773333333333,1972.4586666666667,1981.4613333333334,1990.464,1998.464,2004.4586666666667,2010.4746666666667,2022.1013333333333,2034.0906666666667,2047.0613333333333,2059.0506666666665,2070.634666666667,2082.6453333333334],"nonce":"ymAb3fbSX3w="},k,async(n,signal)=>{const r=await fetch(n,{signal,credentials:'omit',referrerPolicy:'no-referrer',redirect:'error'});if(!r.ok)throw Error();return r.arrayBuffer()}).catch(()=>{document.querySelector('.note').textContent='无法启动播放器，请使用原二维码重新扫码。'});k='';},{once:true})})();</script><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="referrer" content="no-referrer"><meta name="robots" content="noindex,nofollow,noarchive"><link rel="icon" href="data:,"><title>视频</title><style>*{box-sizing:border-box}body{margin:0;height:100vh;height:100dvh;display:grid;place-items:center;background:#080a0c;color:white;font:16px/1.6 system-ui;text-align:center}video{width:100vw;height:100vh;height:100dvh;display:block;object-fit:contain}.note,.again,.unmute{position:absolute;max-width:88vw;background:#0e1215e8;padding:12px 20px;border-radius:24px;border:1px solid #ffffff30;color:#fff;font:inherit}.unmute{top:max(18px,env(safe-area-inset-top));right:18px}.again{top:65%}button{cursor:pointer}</style></head><body><video controls="" playsinline="" webkit-playsinline="" muted="" autoplay="" loop="" preload="metadata" aria-label="视频"></video><p class="note" role="status">正在加载…</p><button class="again" hidden="">重试</button><button class="unmute" hidden="">开启声音</button></body></html>
